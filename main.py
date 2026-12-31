@@ -2,9 +2,10 @@
 
 import asyncio
 import sys
-from argparse import ArgumentParser
+from argparse import ArgumentParser, ArgumentTypeError
 from dataclasses import dataclass
 from os import environ
+from typing import Any
 
 from telethon import TelegramClient
 from telethon.tl.types import PeerChannel, PeerChat
@@ -63,7 +64,11 @@ def build_message_url(
 
 
 async def upload(
-    client: TelegramClient, to: int | str, message: str, files: list[str]
+    client: TelegramClient,
+    to: int | str,
+    message: str,
+    files: list[str],
+    reply_to: int | None = None,
 ) -> UploadResult:
     """Upload files and send them as a grouped message to the target chat.
 
@@ -85,10 +90,14 @@ async def upload(
 
     print("Sending message", flush=True)
     message_list = [None] * (len(uploaded_files) - 1) + [message]
+    reply_options: dict[str, Any] = {}
+    if reply_to is not None:
+        reply_options["reply_to"] = reply_to
     sent_messages = await client.send_file(
         entity=to,
         file=uploaded_files,
         caption=message_list,  # type: ignore[arg-type]
+        **reply_options,
     )
     print("Sent message", flush=True)
 
@@ -131,12 +140,30 @@ def write_github_output(result: UploadResult):
         f.write(f"message_id={result.message_ids[0]}\n")
 
 
+def parse_reply_to(value: str) -> int | None:
+    """Parse an optional reply target. An empty value means no reply."""
+    value = value.strip()
+    if not value:
+        return None
+    if not (value.isascii() and value.isdigit()) or int(value) <= 0:
+        raise ArgumentTypeError(
+            f"--reply-to must be a positive message ID or empty, got {value!r}"
+        )
+    return int(value)
+
+
 def get_arg_parser():
     """Create the argument parser for CLI usage."""
     parser = ArgumentParser(prog="TelegramFileUploader", epilog="@GitHub:xz-dev")
     parser.add_argument("--to", help="Chat ID or username")
     parser.add_argument("--message", help="Message")
     parser.add_argument("--files", help="Files", nargs="+")
+    parser.add_argument(
+        "--reply-to",
+        type=parse_reply_to,
+        default=None,
+        help="ID of the message to reply to (empty sends a normal message)",
+    )
     return parser
 
 
@@ -174,7 +201,16 @@ async def async_main():
     bot = TelegramClient("bot", api_id, api_hash)
     await bot.start(bot_token=bot_token)
     try:
-        result = await upload(bot, parse_entity(args.to), args.message, args.files)
+        if args.reply_to is not None:
+            result = await upload(
+                bot,
+                parse_entity(args.to),
+                args.message,
+                args.files,
+                reply_to=args.reply_to,
+            )
+        else:
+            result = await upload(bot, parse_entity(args.to), args.message, args.files)
     finally:
         await bot.disconnect()
 

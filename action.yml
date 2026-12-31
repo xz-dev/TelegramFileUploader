@@ -11,6 +11,10 @@ inputs:
   files:
     description: 'Files (one file per line)'
     required: true
+  reply-to:
+    description: 'ID of the message to reply to (leave empty to send a normal message)'
+    required: false
+    default: ''
 outputs:
   message_url:
     description: 'URL of the first uploaded message'
@@ -27,6 +31,7 @@ runs:
     - "--to=${{ inputs.to-who }}"
     - "--message=${{ inputs.message }}"
     - "--files=${{ inputs.files }}"
+    - "--reply-to=${{ inputs.reply-to }}"
 branding:
   icon: 'upload-cloud'
   color: 'green'

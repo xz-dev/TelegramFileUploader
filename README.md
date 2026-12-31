@@ -5,6 +5,7 @@ A GitHub Action (and standalone CLI tool) for uploading files to Telegram using 
 ## Features
 
 - Upload multiple files as a single grouped message (album)
+- Optionally send the uploaded files as a reply to an existing message
 - Upload progress reporting
 - Returns message URLs and IDs after upload
 - GitHub Actions outputs for downstream steps
@@ -34,6 +35,7 @@ A GitHub Action (and standalone CLI tool) for uploading files to Telegram using 
 | `to-who` | Yes | The recipient (chat ID or username) |
 | `message` | Yes | The message/caption to send with the files |
 | `files` | Yes | File paths to upload, one file per line |
+| `reply-to` | No | ID of the message to reply to, in the same chat. If omitted or empty, sends a normal message |
 
 ### Outputs
 
@@ -81,6 +83,26 @@ Set `API_ID`, `API_HASH`, and `BOT_TOKEN` in your repository's **Settings > Secr
 
 For a real-world usage example, see the [UpgradeAll Android CI workflow](https://github.com/DUpdateSystem/UpgradeAll/blob/master/.github/workflows/android.yml).
 
+### Replying to a Message
+
+Set `reply-to` to a message ID, for example the `message_id` output of an earlier upload:
+
+```yaml
+    - name: Upload more files as a reply
+      uses: xz-dev/TelegramFileUploader@v1.3.0
+      with:
+        to-who: 'username_or_chat_id'
+        message: 'Here are the remaining files!'
+        files: /path/to/file3
+        reply-to: ${{ steps.upload.outputs.message_id }}
+      env:
+        API_ID: ${{ secrets.API_ID }}
+        API_HASH: ${{ secrets.API_HASH }}
+        BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+```
+
+The whole album replies to that message. If `reply-to` is empty (for example, because the earlier step failed), the files are sent as a normal message. A value that is not a positive integer fails before any file is uploaded.
+
 ## Standalone CLI Usage
 
 ```bash
@@ -91,6 +113,12 @@ export API_HASH="your_api_hash"
 export BOT_TOKEN="your_bot_token"
 
 python3 main.py --to "chat_id_or_username" --message "Hello!" --files "file1.txt" "file2.txt"
+```
+
+To reply to an existing message, add `--reply-to` with its message ID:
+
+```bash
+python3 main.py --to "chat_id_or_username" --message "More files" --files "file3.txt" --reply-to 123
 ```
 
 ## Docker Usage
