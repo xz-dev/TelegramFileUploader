@@ -1,18 +1,22 @@
 """Unit tests for pure functions in main.py (no network, no Telegram API)."""
 
 import os
+import sys
 import tempfile
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from telethon.tl.types import PeerChannel, PeerChat, PeerUser
 
 from main import (
     UploadResult,
+    async_main,
     build_message_url,
     get_arg_parser,
     parse_entity,
     process_files_arg,
+    upload,
     validate_env,
     write_github_output,
 )
@@ -311,3 +315,119 @@ class TestParseEntity:
 
     def test_empty_string_stays_string(self):
         assert parse_entity("") == ""
+
+
+def make_telegram_client(file_count: int) -> AsyncMock:
+    client = AsyncMock()
+    client.upload_file.side_effect = [f"uploaded-{i}" for i in range(file_count)]
+    sent = [
+        SimpleNamespace(id=100 + i, peer_id=PeerChannel(channel_id=123))
+        for i in range(file_count)
+    ]
+    client.send_file.return_value = sent[0] if file_count == 1 else sent
+    client.get_entity.return_value = SimpleNamespace(username="testchannel")
+    return client
+
+
+class TestReplyTo:
+    """Tests for the optional reply-to input."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("file_count", [1, 2])
+    async def test_upload_replies_to_message(self, file_count):
+        client = make_telegram_client(file_count)
+        files = [f"file{i}.txt" for i in range(file_count)]
+
+        result = await upload(client, "chat", "hello", files, reply_to=42)
+
+        client.send_file.assert_awaited_once_with(
+            entity="chat",
+            file=[f"uploaded-{i}" for i in range(file_count)],
+            caption=[None] * (file_count - 1) + ["hello"],
+            reply_to=42,
+        )
+        assert result.message_ids == [100 + i for i in range(file_count)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("file_count", [1, 2])
+    async def test_upload_without_reply_is_unchanged(self, file_count):
+        client = make_telegram_client(file_count)
+        files = [f"file{i}.txt" for i in range(file_count)]
+
+        await upload(client, "chat", "hello", files)
+
+        client.send_file.assert_awaited_once_with(
+            entity="chat",
+            file=[f"uploaded-{i}" for i in range(file_count)],
+            caption=[None] * (file_count - 1) + ["hello"],
+        )
+
+    def test_parser_default(self):
+        assert get_arg_parser().parse_args([]).reply_to is None
+
+    @pytest.mark.parametrize(
+        "value,expected", [("", None), ("  ", None), ("42", 42), (" 42 ", 42)]
+    )
+    def test_parser_reply_to(self, value, expected):
+        args = get_arg_parser().parse_args([f"--reply-to={value}"])
+        assert args.reply_to == expected
+
+    @pytest.mark.parametrize("value", ["abc", "0", "-1", "1,2", "1.5"])
+    def test_parser_rejects_invalid_reply_to(self, value):
+        with pytest.raises(SystemExit) as exc:
+            get_arg_parser().parse_args([f"--reply-to={value}"])
+        assert exc.value.code == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "extra,expected",
+        [
+            ([], None),
+            (["--reply-to="], None),
+            (["--reply-to=42"], 42),
+            (["--reply-to", "42"], 42),
+        ],
+    )
+    async def test_async_main_reply_to(self, extra, expected):
+        client = make_telegram_client(2)
+        env = {"API_ID": "12345", "API_HASH": "abc123", "BOT_TOKEN": "tok:en"}
+        argv = [
+            "main.py",
+            "--to=123",
+            "--message=hello",
+            "--files=a.txt\nb.txt",
+            *extra,
+        ]
+        with (
+            patch.dict("os.environ", env, clear=True),
+            patch.object(sys, "argv", argv),
+            patch("main.TelegramClient") as client_class,
+        ):
+            client_class.return_value = client
+            await async_main()
+
+        kwargs = client.send_file.await_args.kwargs
+        if expected is None:
+            assert "reply_to" not in kwargs
+        else:
+            assert kwargs["reply_to"] == expected
+        client.disconnect.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_invalid_reply_to_fails_before_connecting(self):
+        env = {"API_ID": "12345", "API_HASH": "abc123", "BOT_TOKEN": "tok:en"}
+        argv = [
+            "main.py",
+            "--to=123",
+            "--message=hello",
+            "--files=a.txt",
+            "--reply-to=bad",
+        ]
+        with (
+            patch.dict("os.environ", env, clear=True),
+            patch.object(sys, "argv", argv),
+            patch("main.TelegramClient") as client_class,
+            pytest.raises(SystemExit),
+        ):
+            await async_main()
+        client_class.assert_not_called()
