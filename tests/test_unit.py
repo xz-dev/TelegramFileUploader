@@ -431,3 +431,110 @@ class TestReplyTo:
         ):
             await async_main()
         client_class.assert_not_called()
+
+
+class TestAlbumChunking:
+    """Tests for splitting large uploads into a chain of albums."""
+
+    def make_client(self, count: int) -> AsyncMock:
+        client = AsyncMock()
+        client.upload_file.side_effect = [f"uploaded-{i}" for i in range(count)]
+        next_id = 100
+
+        async def send_file(*, entity, file, caption, **kwargs):
+            nonlocal next_id
+            sent = []
+            for _ in file:
+                sent.append(
+                    SimpleNamespace(id=next_id, peer_id=PeerChannel(channel_id=123))
+                )
+                next_id += 1
+            return sent[0] if len(sent) == 1 else sent
+
+        client.send_file.side_effect = send_file
+        client.get_entity.return_value = SimpleNamespace(username="testchannel")
+        return client
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "count,sizes",
+        [
+            (10, [10]),
+            (11, [10, 1]),
+            (12, [10, 2]),
+            (20, [10, 10]),
+            (21, [10, 10, 1]),
+            (31, [10, 10, 10, 1]),
+        ],
+    )
+    @pytest.mark.parametrize("reply_to", [None, 42])
+    async def test_albums_form_reply_chain(self, count, sizes, reply_to):
+        client = self.make_client(count)
+        files = [f"file{i}.txt" for i in range(count)]
+
+        result = await upload(client, "chat", "hello", files, reply_to=reply_to)
+
+        calls = client.send_file.await_args_list
+        assert [len(call.kwargs["file"]) for call in calls] == sizes
+        assert [f for call in calls for f in call.kwargs["file"]] == [
+            f"uploaded-{i}" for i in range(count)
+        ]
+        expected_reply = reply_to
+        offset = 0
+        for index, (call, size) in enumerate(zip(calls, sizes)):
+            expected_caption = [None] * size
+            if index == 0:
+                expected_caption[-1] = "hello"
+            assert call.kwargs["caption"] == expected_caption
+            if expected_reply is None:
+                assert "reply_to" not in call.kwargs
+            else:
+                assert call.kwargs["reply_to"] == expected_reply
+            expected_reply = 100 + offset
+            offset += size
+
+        assert result.message_ids == list(range(100, 100 + count))
+        assert result.message_urls == [
+            f"https://t.me/testchannel/{100 + i}" for i in range(count)
+        ]
+        assert result.last_album_message_id == 100 + count - sizes[-1]
+        client.get_entity.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_writes_last_message_outputs(self, tmp_path):
+        result = await upload(
+            self.make_client(21), "chat", "hello", [f"{i}.txt" for i in range(21)]
+        )
+        output = tmp_path / "output"
+        with patch.dict("os.environ", {"GITHUB_OUTPUT": str(output)}, clear=True):
+            write_github_output(result)
+        values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        assert values["message_id"] == "100"
+        assert values["last_message_id"] == "120"
+        assert values["last_album_message_id"] == "120"
+
+    @pytest.mark.asyncio
+    async def test_last_album_output_for_multiple_files(self, tmp_path):
+        result = await upload(
+            self.make_client(13), "chat", "hello", [f"{i}.txt" for i in range(13)]
+        )
+        output = tmp_path / "output"
+        with patch.dict("os.environ", {"GITHUB_OUTPUT": str(output)}, clear=True):
+            write_github_output(result)
+        values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        assert values["last_message_id"] == "112"
+        assert values["last_album_message_id"] == "110"
+
+    @pytest.mark.asyncio
+    async def test_failure_stops_remaining_albums(self):
+        client = self.make_client(25)
+        client.send_file.side_effect = [
+            [
+                SimpleNamespace(id=100 + i, peer_id=PeerChannel(channel_id=123))
+                for i in range(10)
+            ],
+            RuntimeError("send failed"),
+        ]
+        with pytest.raises(RuntimeError, match="send failed"):
+            await upload(client, "chat", "hello", [f"{i}.txt" for i in range(25)])
+        assert client.send_file.await_count == 2

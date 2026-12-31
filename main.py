@@ -10,6 +10,8 @@ from typing import Any
 from telethon import TelegramClient
 from telethon.tl.types import PeerChannel, PeerChat
 
+ALBUM_LIMIT = 10
+
 
 @dataclass
 class UploadResult:
@@ -17,6 +19,7 @@ class UploadResult:
 
     message_urls: list[str]
     message_ids: list[int]
+    last_album_message_id: int | None = None
 
 
 def validate_env():
@@ -89,21 +92,34 @@ async def upload(
         uploaded_files.append(ufile)
 
     print("Sending message", flush=True)
-    message_list = [None] * (len(uploaded_files) - 1) + [message]
-    reply_options: dict[str, Any] = {}
-    if reply_to is not None:
-        reply_options["reply_to"] = reply_to
-    sent_messages = await client.send_file(
-        entity=to,
-        file=uploaded_files,
-        caption=message_list,  # type: ignore[arg-type]
-        **reply_options,
-    )
+    chunks = [
+        uploaded_files[i : i + ALBUM_LIMIT]
+        for i in range(0, len(uploaded_files), ALBUM_LIMIT)
+    ] or [[]]
+    sent_messages = []
+    current_reply = reply_to
+    last_album_message_id = None
+    for index, chunk in enumerate(chunks):
+        caption: list[str | None] = [None] * len(chunk)
+        if index == 0:
+            caption = [None] * (len(chunk) - 1) + [message]
+        reply_options: dict[str, Any] = {}
+        if current_reply is not None:
+            reply_options["reply_to"] = current_reply
+        sent = await client.send_file(
+            entity=to,
+            file=chunk,
+            caption=caption,  # type: ignore[arg-type]
+            **reply_options,
+        )
+        # Normalize to list (single file returns a single Message, not a list)
+        album = list(sent) if isinstance(sent, list) else [sent]
+        sent_messages.extend(album)
+        if album:
+            # The next album replies to this album, forming a chain.
+            last_album_message_id = album[0].id
+            current_reply = last_album_message_id
     print("Sent message", flush=True)
-
-    # Normalize to list (single file returns a single Message, not a list)
-    if not isinstance(sent_messages, list):
-        sent_messages = [sent_messages]
 
     # Resolve chat username for public URL construction
     chat_username = None
@@ -124,7 +140,11 @@ async def upload(
         url = build_message_url(msg.peer_id, msg.id, chat_username)
         message_urls.append(url)
 
-    return UploadResult(message_urls=message_urls, message_ids=message_ids)
+    return UploadResult(
+        message_urls=message_urls,
+        message_ids=message_ids,
+        last_album_message_id=last_album_message_id,
+    )
 
 
 def write_github_output(result: UploadResult):
@@ -138,6 +158,11 @@ def write_github_output(result: UploadResult):
         # First URL/ID as convenience outputs
         f.write(f"message_url={result.message_urls[0]}\n")
         f.write(f"message_id={result.message_ids[0]}\n")
+        f.write(f"last_message_id={result.message_ids[-1]}\n")
+        last_album = result.last_album_message_id
+        if last_album is None:
+            last_album = result.message_ids[-1]
+        f.write(f"last_album_message_id={last_album}\n")
 
 
 def parse_reply_to(value: str) -> int | None:
