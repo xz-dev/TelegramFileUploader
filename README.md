@@ -5,6 +5,7 @@ A GitHub Action (and standalone CLI tool) for uploading files to Telegram using 
 ## Features
 
 - Upload multiple files as a single grouped message (album)
+- Automatically split more than 10 files into albums of up to 10 files, with each album replying to the previous one
 - Optionally send the uploaded files as a reply to an existing message
 - Upload progress reporting
 - Returns message URLs and IDs after upload
@@ -45,6 +46,8 @@ A GitHub Action (and standalone CLI tool) for uploading files to Telegram using 
 | `message_urls` | Comma-separated URLs of all uploaded messages |
 | `message_id` | ID of the first uploaded message |
 | `message_ids` | Comma-separated IDs of all uploaded messages |
+| `last_message_id` | ID of the last uploaded message |
+| `last_album_message_id` | ID of the first message in the last uploaded album. Use it as `reply-to` in a later step to continue the chain |
 
 ### Example Workflow
 
@@ -89,7 +92,7 @@ Set `reply-to` to a message ID, for example the `message_id` output of an earlie
 
 ```yaml
     - name: Upload more files as a reply
-      uses: xz-dev/TelegramFileUploader@v1.3.0
+      uses: xz-dev/TelegramFileUploader@v1.4.0
       with:
         to-who: 'username_or_chat_id'
         message: 'Here are the remaining files!'
@@ -101,7 +104,9 @@ Set `reply-to` to a message ID, for example the `message_id` output of an earlie
         BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
 ```
 
-The whole album replies to that message. If `reply-to` is empty (for example, because the earlier step failed), the files are sent as a normal message. A value that is not a positive integer fails before any file is uploaded.
+Files are sent in albums of up to 10, Telegram's limit. The first album carries the caption and replies to `reply-to` if it is set. Each subsequent album has no caption and replies to the first message of the previous album.
+
+If `reply-to` is empty (for example, because the earlier step failed), the files are sent as a normal message. A value that is not a positive integer fails before any file is uploaded.
 
 ## Standalone CLI Usage
 

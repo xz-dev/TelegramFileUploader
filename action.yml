@@ -24,6 +24,10 @@ outputs:
     description: 'ID of the first uploaded message'
   message_ids:
     description: 'Comma-separated IDs of all uploaded messages'
+  last_message_id:
+    description: 'ID of the last uploaded message'
+  last_album_message_id:
+    description: 'ID of the first message in the last uploaded album; use this to continue a reply chain'
 runs:
   using: 'docker'
   image: 'Dockerfile'
