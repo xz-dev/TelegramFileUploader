@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import asyncio
+import os
 import sys
 import time
 from argparse import ArgumentParser, ArgumentTypeError
@@ -11,6 +12,8 @@ from typing import Any
 from telethon import TelegramClient
 from telethon.errors import FilePartMissingError
 from telethon.tl.types import PeerChannel, PeerChat
+
+from parallel_upload import upload_file_parallel
 
 ALBUM_LIMIT = 10
 
@@ -81,7 +84,10 @@ SEND_ATTEMPTS = 3
 async def upload_one(client: TelegramClient, file: str, callback) -> Any:
     """Upload one file and return the uploaded file handle."""
     print(f"Uploading {file}", flush=True)
-    ufile = await client.upload_file(file, progress_callback=callback)
+    if os.path.isfile(file):
+        ufile = await upload_file_parallel(client, file, progress_callback=callback)
+    else:
+        ufile = await client.upload_file(file, progress_callback=callback)
     print(f"Uploaded {file}", flush=True)
     return ufile
 
