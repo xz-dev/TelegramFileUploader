@@ -56,6 +56,11 @@ BIG_FILE_THRESHOLD = 10 * 1024 * 1024  # larger files use SaveBigFilePart
 MAX_CONNECTIONS = 8
 PARTS_PER_CONNECTION = 2
 MAX_IN_FLIGHT = MAX_CONNECTIONS * PARTS_PER_CONNECTION  # 16
+# When the main connection is the only one available, it may carry more than
+# 2 parts, up to this many.
+MAIN_ONLY_IN_FLIGHT = 8
+CONNECT_TIMEOUT = 30.0  # seconds for opening or reopening a connection
+PART_TIMEOUT = 120.0  # seconds to wait for one part to be answered
 LIMIT_FACTOR = 0.75
 
 PART_ATTEMPTS = 5  # attempts for errors that are not rate limits
@@ -137,8 +142,23 @@ class ConcurrencyController:
             while True:
                 limit = self.limit if cap is None else min(self.limit, cap)
                 if self.in_flight < limit:
-                    usable = [c for c in connections if not c.broken] or connections[:1]
-                    free = [c for c in usable if c.in_flight < PARTS_PER_CONNECTION]
+                    usable = [
+                        c for c in connections if not c.broken and not c.recovering
+                    ]
+                    if not usable:
+                        if any(c.recovering for c in connections):
+                            # Every usable connection is reconnecting; wait
+                            # until one of them is ready again.
+                            await condition.wait()
+                            continue
+                        usable = connections[:1]
+                    # With a single usable connection, allow more parts on it.
+                    per_connection = (
+                        MAIN_ONLY_IN_FLIGHT
+                        if len(usable) == 1
+                        else PARTS_PER_CONNECTION
+                    )
+                    free = [c for c in usable if c.in_flight < per_connection]
                     preferred = [c for c in free if c is not blocked] or free
                     if preferred:
                         connection = min(preferred, key=lambda c: c.in_flight)
@@ -210,6 +230,21 @@ class UploadConnection:
         self.extra = extra
         self.in_flight = 0
         self.broken = False
+        # Set while the connection is being reconnected, so no part is sent
+        # on it (or replaces its sender) in the meantime.
+        self.recovering = False
+        # Bumped whenever the sender is closed by us after a failure, so
+        # parts that were in flight on the old sender can tell.
+        self.generation = 0
+
+
+async def _close_sender(sender: Any) -> None:
+    if sender is None:
+        return
+    try:
+        await sender.disconnect()
+    except Exception:  # noqa: BLE001, S110 - closing is best effort
+        pass
 
 
 async def _open_extra_sender(client: Any) -> Any:
@@ -218,38 +253,48 @@ async def _open_extra_sender(client: Any) -> Any:
 
     session = client.session
     auth_key = session.auth_key
-    if auth_key is None:
+    if auth_key is None or not getattr(auth_key, "key", True):
         raise RuntimeError("no authorization key")
-    sender = MTProtoSender(auth_key, loggers=client._log)
-    await sender.connect(
-        client._connection(
-            session.server_address,
-            session.port,
-            session.dc_id,
-            loggers=client._log,
-            proxy=client._proxy,
-            local_addr=getattr(client, "_local_addr", None),
-        )
-    )
-    # Initialize the session on this connection (layer, client info), as
-    # Telethon does for its main connection.
-    init = getattr(client, "_init_request", None)
-    if init is not None:
-        from telethon.tl.alltlobjects import LAYER
-        from telethon.tl.functions import InvokeWithLayerRequest
+    # No automatic reconnect: after a reconnect Telethon would not send
+    # initConnection again on this connection, and a failed automatic
+    # reconnect can leave the sender unusable. Failures are handled by
+    # reopening the connection here instead.
+    sender = MTProtoSender(auth_key, loggers=client._log, auto_reconnect=False)
+    try:
+        async with asyncio.timeout(CONNECT_TIMEOUT):
+            await sender.connect(
+                client._connection(
+                    session.server_address,
+                    session.port,
+                    session.dc_id,
+                    loggers=client._log,
+                    proxy=client._proxy,
+                    local_addr=getattr(client, "_local_addr", None),
+                )
+            )
+            # Initialize the session on this connection (layer, client info),
+            # as Telethon does for its main connection.
+            init = getattr(client, "_init_request", None)
+            if init is not None:
+                from telethon.tl.alltlobjects import LAYER
+                from telethon.tl.functions import InvokeWithLayerRequest
 
-        try:
-            await sender.send(InvokeWithLayerRequest(LAYER, init))
-        except Exception:
-            await sender.disconnect()
-            raise
+                request: Any = init
+                if getattr(client, "_no_updates", False):
+                    from telethon.tl.functions import InvokeWithoutUpdatesRequest
+
+                    request = InvokeWithoutUpdatesRequest(request)
+                await sender.send(InvokeWithLayerRequest(LAYER, request))
+    except BaseException:
+        await _close_sender(sender)
+        raise
     return sender
 
 
 def _supports_extra_connections(client: Any) -> bool:
     return all(
-        hasattr(client, name) for name in ("session", "_connection", "_call", "_log")
-    )
+        hasattr(client, name) for name in ("session", "_connection", "_log")
+    ) and (hasattr(client, "_call") or hasattr(client, "_sender"))
 
 
 async def open_connections(client: Any, wanted: int) -> list[UploadConnection]:
@@ -276,36 +321,132 @@ async def open_connections(client: Any, wanted: int) -> list[UploadConnection]:
 
 async def close_connections(connections: list[UploadConnection]) -> None:
     for connection in connections:
-        if connection.extra and connection.sender is not None:
-            try:
-                await connection.sender.disconnect()
-            except Exception:  # noqa: BLE001, S110 - closing is best effort
-                pass
+        if connection.extra:
+            sender, connection.sender = connection.sender, None
+            await _close_sender(sender)
 
 
-async def _reopen_extra(client: Any, connection: UploadConnection) -> bool:
+async def _notify(limits: "ConcurrencyController") -> None:
+    condition = limits._cond()
+    async with condition:
+        condition.notify_all()
+
+
+async def _recover(
+    client: Any, connection: UploadConnection, limits: "ConcurrencyController"
+) -> None:
+    """Reconnect a connection that was closed.
+
+    The caller must have set ``connection.recovering``.
+    """
     try:
-        if connection.sender is not None:
+        if connection.extra:
+            await _close_sender(connection.sender)
+            connection.sender = None
             try:
-                await connection.sender.disconnect()
-            except Exception:  # noqa: BLE001, S110
-                pass
-        connection.sender = await _open_extra_sender(client)
-        connection.broken = False
-        return True
-    except Exception:  # noqa: BLE001
-        connection.broken = True
-        return False
+                connection.sender = await _open_extra_sender(client)
+                connection.broken = False
+            except Exception as error:  # noqa: BLE001
+                connection.broken = True
+                print(
+                    f"Could not reopen upload connection ({type(error).__name__}: "
+                    f"{error}); continuing without it",
+                    flush=True,
+                )
+        else:
+            try:
+                async with asyncio.timeout(CONNECT_TIMEOUT):
+                    if client.is_connected():
+                        # Connected, but a part timed out: the connection is
+                        # stuck, so close it before connecting again.
+                        await client._sender.disconnect()
+                    await client.connect()
+            except Exception as error:  # noqa: BLE001
+                print(
+                    f"Could not reconnect ({type(error).__name__}: {error})",
+                    flush=True,
+                )
+    finally:
+        connection.recovering = False
+        await _notify(limits)
+
+
+def _sender_for(client: Any, connection: UploadConnection) -> Any:
+    return connection.sender if connection.extra else getattr(client, "_sender", None)
 
 
 async def _send(client: Any, connection: UploadConnection, request: Any) -> Any:
-    """Send one request without letting Telethon sleep through flood waits."""
-    if hasattr(client, "_call"):
-        sender = connection.sender if connection.extra else client._sender
-        return await client._call(sender, request, flood_sleep_threshold=0)
-    if connection.extra:
-        raise RuntimeError("extra connection without client._call")
-    return await client(request)
+    """Send one part request so that flood waits and disconnects surface here.
+
+    Telethon's ``_call`` sleeps through flood waits up to
+    ``client.flood_sleep_threshold`` (60 s by default) even when
+    ``flood_sleep_threshold=0`` is passed, because it compares the wait with
+    the client-wide threshold. Sending through the sender directly lets the
+    flood wait reach the adaptive concurrency logic right away.
+
+    Telethon also leaves requests that were still queued, and not yet
+    written, unresolved when a connection is closed (for example by transport
+    error -429). Waiting on the sender's ``disconnected`` future as well
+    turns that into an error instead of a hang.
+    """
+    sender = _sender_for(client, connection)
+    if sender is None or not hasattr(sender, "send"):
+        # Test doubles and clients without direct sender access.
+        if hasattr(client, "_call"):
+            target = connection.sender if connection.extra else client._sender
+            return await client._call(target, request, flood_sleep_threshold=0)
+        if connection.extra:
+            raise RuntimeError("extra connection without client._call")
+        return await client(request)
+
+    if getattr(client, "_no_updates", False):
+        from telethon.tl.functions import InvokeWithoutUpdatesRequest
+
+        request = InvokeWithoutUpdatesRequest(request)
+    future = sender.send(request)
+    disconnected = getattr(sender, "disconnected", None)
+    if not asyncio.isfuture(disconnected):
+        return await future
+    waiter = asyncio.ensure_future(disconnected)
+    try:
+        await asyncio.wait(
+            {future, waiter},
+            timeout=PART_TIMEOUT,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+    except BaseException:
+        future.cancel()
+        raise
+    finally:
+        if not waiter.done():
+            waiter.cancel()
+        elif not waiter.cancelled():
+            waiter.exception()  # retrieve it so it is not logged as unretrieved
+    if future.done():
+        return future.result()
+    future.cancel()
+    if waiter.done():
+        raise ConnectionError(
+            "upload connection disconnected before the part was answered"
+        )
+    raise TimeoutError(f"upload part was not answered within {PART_TIMEOUT:g}s")
+
+
+def _connection_lost(
+    client: Any, connection: UploadConnection, error: BaseException, generation: int
+) -> bool:
+    """Whether the connection of this part was closed by the failure."""
+    if connection.generation != generation:
+        return False
+    if isinstance(error, InvalidBufferError) and error.code == TRANSPORT_FLOOD_CODE:
+        return True
+    if isinstance(error, TimeoutError):
+        return True
+    sender = _sender_for(client, connection)
+    check = getattr(sender, "is_connected", None)
+    if callable(check):
+        return not check()
+    return isinstance(error, (OSError, ConnectionError))
 
 
 async def upload_file_parallel(
@@ -330,9 +471,13 @@ async def upload_file_parallel(
     start_limit = limits.limit
 
     effective = limits.limit if cap is None else min(limits.limit, cap)
-    wanted = min(MAX_CONNECTIONS, max(1, math.ceil(effective / PARTS_PER_CONNECTION)))
+    # Only open as many connections as this file can use: a small file
+    # should not open connections it never sends on.
+    usable_parts = min(part_count, effective)
+    wanted = min(
+        MAX_CONNECTIONS, max(1, math.ceil(usable_parts / PARTS_PER_CONNECTION))
+    )
     connections = await open_connections(client, wanted)
-    capacity = len(connections) * PARTS_PER_CONNECTION
 
     loop = asyncio.get_running_loop()
     sent_bytes = 0
@@ -347,64 +492,80 @@ async def upload_file_parallel(
             connection = await limits.acquire(connections, cap, avoid)
             avoid = None
             seen_reductions = limits.reductions
+            generation = connection.generation
             if is_big:
                 request: Any = SaveBigFilePartRequest(file_id, index, part_count, data)
             else:
                 request = SaveFilePartRequest(file_id, index, data)
+            lost = False
+            error: BaseException = RuntimeError("unreachable")
             try:
                 result = await _send(client, connection, request)
-            except Exception as error:
-                await limits.release(connection)
-                if is_limit_error(error):
-                    limit_attempts += 1
-                    await limits.on_limit(seen_reductions, error)
-                    if limit_attempts >= LIMIT_ATTEMPTS:
-                        raise
-                    if isinstance(error, InvalidBufferError):
-                        # -429 closes the connection.
-                        if connection.extra:
-                            await _reopen_extra(client, connection)
-                        else:
-                            try:
-                                if not client.is_connected():
-                                    await client.connect()
-                            except Exception:  # noqa: BLE001, S110
-                                pass
-                    avoid = connection
-                    wait = limit_wait_seconds(error)
-                    print(
-                        f"Waiting {wait:g}s before retrying part {index} of {file_name}",
-                        flush=True,
-                    )
-                    await asyncio.sleep(wait)
-                    continue
-                if connection.extra and isinstance(error, (OSError, ConnectionError)):
-                    # The extra connection failed; retry the part elsewhere.
-                    connection.broken = True
-                    if any(not c.broken for c in connections):
-                        print(
-                            f"Upload connection failed ({type(error).__name__}: "
-                            f"{error}); continuing with the remaining connections",
-                            flush=True,
-                        )
-                        await limits.on_connection_lost()
-                        continue
-                attempts += 1
-                if attempts >= PART_ATTEMPTS or not _is_retryable(error):
+            except Exception as exc:  # noqa: BLE001 - classified below
+                error = exc
+                lost = _connection_lost(client, connection, error, generation)
+            except asyncio.CancelledError:
+                task = asyncio.current_task()
+                if task is not None and task.cancelling():
+                    await limits.release(connection)
                     raise
+                # Telethon cancels pending requests when it closes a
+                # connection without an error.
+                error = ConnectionError("upload connection closed")
+                lost = True
+            else:
+                await limits.release(connection)
+                if not result:
+                    raise RuntimeError(f"Failed to upload file part {index}.")
+                return
+
+            limit_error = is_limit_error(error)
+            if (
+                lost
+                and not connection.recovering
+                and connection.generation == generation
+            ):
+                # First part to notice this failure reconnects the connection.
+                # It stays unavailable until then, so other parts are not sent
+                # on a closed connection.
+                connection.recovering = True
+                connection.generation += 1
+                await limits.release(connection)
+                await _recover(client, connection, limits)
+            else:
+                await limits.release(connection)
+
+            if limit_error:
+                limit_attempts += 1
+                await limits.on_limit(seen_reductions, error)
+                if limit_attempts >= LIMIT_ATTEMPTS:
+                    raise error
+                avoid = connection
+                wait = limit_wait_seconds(error)
                 print(
-                    f"Retrying part {index} of {file_name} after error: {error}",
+                    f"Waiting {wait:g}s before retrying part {index} of {file_name}",
                     flush=True,
                 )
-                await asyncio.sleep(attempts)
+                await asyncio.sleep(wait)
                 continue
-            except BaseException:
-                await limits.release(connection)
-                raise
-            await limits.release(connection)
-            if not result:
-                raise RuntimeError(f"Failed to upload file part {index}.")
-            return
+            if (
+                lost
+                and connection.extra
+                and connection.broken
+                and any(not c.broken for c in connections)
+            ):
+                # The extra connection could not be reopened; retry elsewhere.
+                await limits.on_connection_lost()
+                continue
+            attempts += 1
+            if attempts >= PART_ATTEMPTS or not (lost or _is_retryable(error)):
+                raise error
+            print(
+                f"Retrying part {index} of {file_name} after error: {error}",
+                flush=True,
+            )
+            await asyncio.sleep(attempts)
+            continue
 
     fd = os.open(file, os.O_RDONLY)
     try:
@@ -442,7 +603,7 @@ async def upload_file_parallel(
 
         # Enough workers to fill every connection; the controller caps
         # how many parts are actually in flight.
-        worker_count = max(1, min(part_count, max(capacity, MAX_IN_FLIGHT)))
+        worker_count = max(1, min(part_count, MAX_IN_FLIGHT))
         await asyncio.gather(*(worker() for _ in range(worker_count)))
     finally:
         os.close(fd)

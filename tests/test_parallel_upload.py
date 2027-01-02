@@ -100,8 +100,9 @@ async def test_parts_are_sent_concurrently(tmp_path):
     path = write_file(tmp_path, PART_SIZE * 16)
     client = FakeTelegram(delay=0.02)
     await upload_file_parallel(client, path, workers=4)
-    # A fake client has only the main connection, which carries 2 parts.
-    assert client.max_in_flight == 2
+    # A fake client has only the main connection, which may carry up to 8
+    # parts, so the caller's cap of 4 applies.
+    assert client.max_in_flight == 4
 
 
 async def test_single_worker_is_sequential(tmp_path):
@@ -347,3 +348,56 @@ async def test_limit_wait_is_honored(tmp_path, monkeypatch):
     await upload_file_parallel(client, write_file(tmp_path, PART_SIZE, "d.bin"))
     assert 7.0 in waits
     assert client.attempts[0] == 2
+
+
+async def test_small_file_opens_no_extra_connections(tmp_path, monkeypatch):
+    _fresh(monkeypatch)
+    opened = use_fake_extra_connections(monkeypatch)
+    client = RecordingTelegram(delay=0)
+    await upload_file_parallel(client, write_file(tmp_path, PART_SIZE * 2, "two.bin"))
+    assert opened == []
+    assert client.assembled() == Path(tmp_path / "two.bin").read_bytes()
+
+
+async def test_main_connection_alone_carries_up_to_eight(tmp_path, monkeypatch):
+    _fresh(monkeypatch)
+    opened = use_fake_extra_connections(monkeypatch, fail_after=0)
+    client = RecordingTelegram(delay=0.03)
+    await upload_file_parallel(client, write_file(tmp_path, PART_SIZE * 20))
+    assert opened == []
+    assert client.max_in_flight == 8
+    assert client.assembled() == Path(tmp_path / "blob.bin").read_bytes()
+
+
+async def test_flood_wait_is_not_slept_through_by_telethon(tmp_path, monkeypatch):
+    """A flood wait from the real Telethon sender path reaches the backoff."""
+    from telethon import TelegramClient
+    from telethon.sessions import MemorySession
+
+    _fresh(monkeypatch)
+    monkeypatch.setattr(parallel_upload.asyncio, "sleep", _no_sleep)
+
+    class FloodOnceSender:
+        def __init__(self):
+            self.sent = 0
+
+        def is_connected(self):
+            return True
+
+        def send(self, request, ordered=False):
+            self.sent += 1
+            future = asyncio.get_running_loop().create_future()
+            if self.sent == 1:
+                future.set_exception(FloodWaitError(request=None, capture=2))
+            else:
+                future.set_result(True)
+            return future
+
+    client = TelegramClient(MemorySession(), 1, "x")
+    sender = FloodOnceSender()
+    client._sender = sender
+    await asyncio.wait_for(
+        upload_file_parallel(client, write_file(tmp_path, 1000, "flood.bin")), 5
+    )
+    assert sender.sent == 2
+    assert parallel_upload.controller().limit == 12
