@@ -2,12 +2,14 @@
 
 import asyncio
 import sys
+import time
 from argparse import ArgumentParser, ArgumentTypeError
 from dataclasses import dataclass
 from os import environ
 from typing import Any
 
 from telethon import TelegramClient
+from telethon.errors import FilePartMissingError
 from telethon.tl.types import PeerChannel, PeerChat
 
 ALBUM_LIMIT = 10
@@ -66,6 +68,102 @@ def build_message_url(
     return f"https://t.me/c/{peer_id.user_id}/{message_id}"
 
 
+# Telegram drops uploaded file parts that are not sent for a while. When an
+# album is uploaded file by file and the whole upload takes too long (large
+# files on a slow link), sending the album fails with FilePartMissingError and
+# nothing is posted. Re-upload files whose upload finished too long ago right
+# before sending, and if the error still happens, re-upload the whole album
+# and send it again.
+STALE_UPLOAD_SECONDS = float(environ.get("TELEGRAM_STALE_UPLOAD_SECONDS", "600"))
+SEND_ATTEMPTS = 3
+
+
+async def upload_one(client: TelegramClient, file: str, callback) -> Any:
+    """Upload one file and return the uploaded file handle."""
+    print(f"Uploading {file}", flush=True)
+    ufile = await client.upload_file(file, progress_callback=callback)
+    print(f"Uploaded {file}", flush=True)
+    return ufile
+
+
+async def refresh_stale_uploads(
+    client: TelegramClient,
+    chunk_files: list[str],
+    uploaded_files: list[Any],
+    uploaded_at: list[float],
+    start: int,
+    callback,
+) -> None:
+    """Re-upload files of this album whose upload finished too long ago.
+
+    Files are refreshed from the most recently uploaded to the oldest, so the
+    files refreshed first are the ones that would otherwise wait longest
+    while the older ones are uploaded again.
+    """
+    stale = [
+        offset
+        for offset in range(len(chunk_files))
+        if time.monotonic() - uploaded_at[start + offset] > STALE_UPLOAD_SECONDS
+    ]
+    for offset in reversed(stale):
+        file = chunk_files[offset]
+        age = time.monotonic() - uploaded_at[start + offset]
+        print(
+            f"Re-uploading {file}: uploaded {age / 60:.1f} min ago, "
+            "Telegram may have dropped its parts",
+            flush=True,
+        )
+        uploaded_files[start + offset] = await upload_one(client, file, callback)
+        uploaded_at[start + offset] = time.monotonic()
+
+
+def is_file_part_missing(error: BaseException) -> bool:
+    """Whether Telegram reported that uploaded file parts are gone."""
+    return isinstance(error, FilePartMissingError) or "missing from storage" in str(
+        error
+    )
+
+
+async def send_chunk_with_retry(
+    client: TelegramClient,
+    to: int | str,
+    chunk: list[Any],
+    caption: list[str | None],
+    reply_options: dict[str, Any],
+    chunk_files: list[str],
+    uploaded_files: list[Any],
+    uploaded_at: list[float],
+    start: int,
+    callback,
+) -> Any:
+    """Send one album, re-uploading every file if Telegram lost the parts."""
+    attempt = 1
+    while True:
+        try:
+            return await client.send_file(
+                entity=to,
+                file=chunk,
+                caption=caption,  # type: ignore[arg-type]
+                **reply_options,
+            )
+        except Exception as error:
+            if not is_file_part_missing(error) or attempt >= SEND_ATTEMPTS:
+                raise
+            print(
+                f"Telegram lost uploaded parts ({error}); re-uploading "
+                f"{len(chunk_files)} file(s) and retrying "
+                f"({attempt + 1}/{SEND_ATTEMPTS})",
+                flush=True,
+            )
+            for offset in reversed(range(len(chunk_files))):
+                uploaded_files[start + offset] = await upload_one(
+                    client, chunk_files[offset], callback
+                )
+                uploaded_at[start + offset] = time.monotonic()
+            chunk[:] = uploaded_files[start : start + len(chunk_files)]
+            attempt += 1
+
+
 async def upload(
     client: TelegramClient,
     to: int | str,
@@ -85,11 +183,10 @@ async def upload(
 
     # Upload files
     uploaded_files = []
+    uploaded_at: list[float] = []
     for file in files:
-        print(f"Uploading {file}", flush=True)
-        ufile = await client.upload_file(file, progress_callback=callback)
-        print(f"Uploaded {file}", flush=True)
-        uploaded_files.append(ufile)
+        uploaded_files.append(await upload_one(client, file, callback))
+        uploaded_at.append(time.monotonic())
 
     print("Sending message", flush=True)
     chunks = [
@@ -106,11 +203,27 @@ async def upload(
         reply_options: dict[str, Any] = {}
         if current_reply is not None:
             reply_options["reply_to"] = current_reply
-        sent = await client.send_file(
-            entity=to,
-            file=chunk,
-            caption=caption,  # type: ignore[arg-type]
-            **reply_options,
+        start = index * ALBUM_LIMIT
+        await refresh_stale_uploads(
+            client,
+            files[start : start + len(chunk)],
+            uploaded_files,
+            uploaded_at,
+            start,
+            callback,
+        )
+        chunk = uploaded_files[start : start + len(chunk)]
+        sent = await send_chunk_with_retry(
+            client,
+            to,
+            chunk,
+            caption,
+            reply_options,
+            files[start : start + len(chunk)],
+            uploaded_files,
+            uploaded_at,
+            start,
+            callback,
         )
         # Normalize to list (single file returns a single Message, not a list)
         album = list(sent) if isinstance(sent, list) else [sent]
