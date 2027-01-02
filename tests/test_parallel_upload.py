@@ -3,10 +3,12 @@
 import asyncio
 import hashlib
 import os
+import struct
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from telethon.errors import FloodWaitError, ServerError
+from telethon.errors import FloodWaitError, InvalidBufferError, ServerError
 from telethon.tl.functions.upload import (
     SaveBigFilePartRequest,
     SaveFilePartRequest,
@@ -14,7 +16,16 @@ from telethon.tl.functions.upload import (
 from telethon.tl.types import InputFileBig
 
 import parallel_upload
-from parallel_upload import PART_SIZE, upload_file_parallel, upload_workers
+from parallel_upload import PART_SIZE, max_in_flight, upload_file_parallel
+
+
+async def _no_sleep(_):
+    return None
+
+
+def _fresh(monkeypatch):
+    parallel_upload.reset_controller()
+    monkeypatch.delenv("TELEGRAM_UPLOAD_WORKERS", raising=False)
 
 
 class FakeTelegram:
@@ -89,6 +100,8 @@ async def test_parts_are_sent_concurrently(tmp_path):
     path = write_file(tmp_path, PART_SIZE * 16)
     client = FakeTelegram(delay=0.02)
     await upload_file_parallel(client, path, workers=4)
+    # A fake client has only the main connection, which may carry up to 8
+    # parts, so the caller's cap of 4 applies.
     assert client.max_in_flight == 4
 
 
@@ -151,21 +164,21 @@ async def test_gives_up_after_attempts(tmp_path, monkeypatch):
     monkeypatch.setattr(parallel_upload.asyncio, "sleep", no_sleep)
     path = write_file(tmp_path, PART_SIZE * 2)
     flood = FloodWaitError(request=None, capture=1)
-    client = FakeTelegram(delay=0, fail={0: [flood] * 10})
+    client = FakeTelegram(delay=0, fail={0: [flood] * 20})
     with pytest.raises(FloodWaitError):
         await upload_file_parallel(client, path, workers=1)
-    assert client.attempts[0] == parallel_upload.PART_ATTEMPTS
+    assert client.attempts[0] == parallel_upload.LIMIT_ATTEMPTS
 
 
 def test_workers_from_environment(monkeypatch):
     monkeypatch.delenv("TELEGRAM_UPLOAD_WORKERS", raising=False)
-    assert upload_workers() == parallel_upload.DEFAULT_WORKERS
+    assert max_in_flight() == parallel_upload.MAX_IN_FLIGHT
     monkeypatch.setenv("TELEGRAM_UPLOAD_WORKERS", "3")
-    assert upload_workers() == 3
+    assert max_in_flight() == 3
     monkeypatch.setenv("TELEGRAM_UPLOAD_WORKERS", "0")
-    assert upload_workers() == 1
+    assert max_in_flight() == 1
     monkeypatch.setenv("TELEGRAM_UPLOAD_WORKERS", "many")
-    assert upload_workers() == parallel_upload.DEFAULT_WORKERS
+    assert max_in_flight() == parallel_upload.MAX_IN_FLIGHT
 
 
 async def test_upload_one_uses_parallel_upload_for_files(tmp_path, monkeypatch):
@@ -181,3 +194,210 @@ async def test_upload_one_uses_parallel_upload_for_files(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "upload_file_parallel", fake_parallel)
     assert await main.upload_one(object(), path, None) == "handle"
     assert calls == [path]
+
+
+class RecordingTelegram(FakeTelegram):
+    """Fake client that exposes Telethon internals for extra connections."""
+
+    def __init__(self, delay=0.01, fail=None, extra_fail=False):
+        super().__init__(delay, fail)
+        self.session = SimpleNamespace(
+            auth_key=object(), server_address="127.0.0.1", port=443, dc_id=2
+        )
+        self._log = None
+        self._proxy = None
+        self._sender = "main"
+        self.calls = []
+        self.thresholds = []
+        self.extra_fail = extra_fail
+        self.opened = 0
+
+    def _connection(self, *args, **kwargs):
+        return object()
+
+    async def _call(self, sender, request, ordered=False, flood_sleep_threshold=None):
+        self.calls.append(sender)
+        self.thresholds.append(flood_sleep_threshold)
+        return await self(request)
+
+    def is_connected(self):
+        return True
+
+
+class FakeSender:
+    def __init__(self):
+        self.closed = False
+
+    async def disconnect(self):
+        self.closed = True
+
+
+def use_fake_extra_connections(monkeypatch, fail_after=None):
+    opened = []
+
+    async def fake_open(client):
+        if fail_after is not None and len(opened) >= fail_after:
+            raise OSError("cannot connect")
+        sender = FakeSender()
+        opened.append(sender)
+        return sender
+
+    monkeypatch.setattr(parallel_upload, "_open_extra_sender", fake_open)
+    return opened
+
+
+def test_reduced_limit_steps():
+    limit = 16
+    steps = []
+    for _ in range(12):
+        limit = parallel_upload.reduced_limit(limit)
+        steps.append(limit)
+    assert steps == [12, 9, 6, 4, 3, 2, 1, 1, 1, 1, 1, 1]
+
+
+def test_limit_error_detection():
+    from telethon.errors import FloodPremiumWaitError
+
+    assert parallel_upload.is_limit_error(FloodWaitError(request=None, capture=3))
+    assert parallel_upload.is_limit_error(
+        FloodPremiumWaitError(request=None, capture=3)
+    )
+    assert parallel_upload.is_limit_error(InvalidBufferError(struct.pack("<i", -429)))
+    assert not parallel_upload.is_limit_error(
+        InvalidBufferError(struct.pack("<i", -404))
+    )
+    assert not parallel_upload.is_limit_error(ValueError("bad"))
+
+
+async def test_starts_at_maximum_spread_over_connections(tmp_path, monkeypatch):
+    _fresh(monkeypatch)
+    opened = use_fake_extra_connections(monkeypatch)
+    path = write_file(tmp_path, PART_SIZE * 40)
+    client = RecordingTelegram(delay=0.03)
+    await upload_file_parallel(client, path)
+    assert len(opened) == 7
+    assert client.max_in_flight == 16
+    assert set(client.calls) == {"main", *opened}
+    for sender in opened:
+        assert client.calls.count(sender) > 0
+        assert sender.closed
+    assert all(t == 0 for t in client.thresholds)
+    assert client.assembled() == Path(path).read_bytes()
+
+
+async def test_falls_back_when_extra_connections_fail(tmp_path, monkeypatch):
+    _fresh(monkeypatch)
+    opened = use_fake_extra_connections(monkeypatch, fail_after=2)
+    path = write_file(tmp_path, PART_SIZE * 20)
+    client = RecordingTelegram(delay=0.02)
+    await upload_file_parallel(client, path)
+    assert len(opened) == 2
+    # main + 2 extra connections, 2 parts each
+    assert client.max_in_flight == 6
+    assert client.assembled() == Path(path).read_bytes()
+
+
+async def test_burst_of_limits_reduces_once_and_carries_over(
+    tmp_path, monkeypatch, capsys
+):
+    _fresh(monkeypatch)
+    flood = FloodWaitError(request=None, capture=0)
+    # Parts 0 and 1 are in flight together and both hit the limit.
+    client = FakeTelegram(delay=0.01, fail={0: [flood], 1: [flood]})
+    path = write_file(tmp_path, PART_SIZE * 6)
+    await upload_file_parallel(client, path)
+    limits = parallel_upload.controller()
+    assert limits.limit == 12
+    assert limits.reductions == 1
+    assert client.assembled() == Path(path).read_bytes()
+
+    # Next file starts from the reduced level.
+    client2 = FakeTelegram(delay=0)
+    await upload_file_parallel(client2, write_file(tmp_path, PART_SIZE * 2, "b.bin"))
+    out = capsys.readouterr().out
+    assert "upload concurrency 16 -> 12" in out
+    assert "same burst" in out
+    assert "concurrency 12 -> 12" in out
+    assert "MiB/s" in out
+
+
+async def test_later_limit_reduces_again(tmp_path, monkeypatch):
+    _fresh(monkeypatch)
+    monkeypatch.setattr(parallel_upload.asyncio, "sleep", _no_sleep)
+    flood = FloodWaitError(request=None, capture=1)
+    # Part 0 fails once, and is retried; make a later part fail after the
+    # first reduction has been observed by a newly sent part.
+    client = FakeTelegram(delay=0.01, fail={0: [flood]})
+    await upload_file_parallel(client, write_file(tmp_path, PART_SIZE * 3))
+    assert parallel_upload.controller().limit == 12
+    client2 = FakeTelegram(delay=0.01, fail={0: [flood]})
+    await upload_file_parallel(client2, write_file(tmp_path, PART_SIZE * 3, "c.bin"))
+    assert parallel_upload.controller().limit == 9
+
+
+async def test_limit_wait_is_honored(tmp_path, monkeypatch):
+    _fresh(monkeypatch)
+    waits = []
+
+    async def record(seconds):
+        waits.append(seconds)
+
+    monkeypatch.setattr(parallel_upload.asyncio, "sleep", record)
+    flood = FloodWaitError(request=None, capture=7)
+    client = FakeTelegram(delay=0, fail={0: [flood]})
+    await upload_file_parallel(client, write_file(tmp_path, PART_SIZE, "d.bin"))
+    assert 7.0 in waits
+    assert client.attempts[0] == 2
+
+
+async def test_small_file_opens_no_extra_connections(tmp_path, monkeypatch):
+    _fresh(monkeypatch)
+    opened = use_fake_extra_connections(monkeypatch)
+    client = RecordingTelegram(delay=0)
+    await upload_file_parallel(client, write_file(tmp_path, PART_SIZE * 2, "two.bin"))
+    assert opened == []
+    assert client.assembled() == Path(tmp_path / "two.bin").read_bytes()
+
+
+async def test_main_connection_alone_carries_up_to_eight(tmp_path, monkeypatch):
+    _fresh(monkeypatch)
+    opened = use_fake_extra_connections(monkeypatch, fail_after=0)
+    client = RecordingTelegram(delay=0.03)
+    await upload_file_parallel(client, write_file(tmp_path, PART_SIZE * 20))
+    assert opened == []
+    assert client.max_in_flight == 8
+    assert client.assembled() == Path(tmp_path / "blob.bin").read_bytes()
+
+
+async def test_flood_wait_is_not_slept_through_by_telethon(tmp_path, monkeypatch):
+    """A flood wait from the real Telethon sender path reaches the backoff."""
+    from telethon import TelegramClient
+    from telethon.sessions import MemorySession
+
+    _fresh(monkeypatch)
+    monkeypatch.setattr(parallel_upload.asyncio, "sleep", _no_sleep)
+
+    class FloodOnceSender:
+        def __init__(self):
+            self.sent = 0
+
+        def is_connected(self):
+            return True
+
+        def send(self, request, ordered=False):
+            self.sent += 1
+            future = asyncio.get_running_loop().create_future()
+            if self.sent == 1:
+                future.set_exception(FloodWaitError(request=None, capture=2))
+            else:
+                future.set_result(True)
+            return future
+
+    client = TelegramClient(MemorySession(), 1, "x")
+    sender = FloodOnceSender()
+    client._sender = sender
+    await asyncio.wait_for(
+        upload_file_parallel(client, write_file(tmp_path, 1000, "flood.bin")), 5
+    )
+    assert sender.sent == 2
+    assert parallel_upload.controller().limit == 12
