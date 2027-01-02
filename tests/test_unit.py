@@ -7,8 +7,10 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from telethon.errors import FilePartMissingError
 from telethon.tl.types import PeerChannel, PeerChat, PeerUser
 
+import main as main_module
 from main import (
     UploadResult,
     async_main,
@@ -538,3 +540,110 @@ class TestAlbumChunking:
         with pytest.raises(RuntimeError, match="send failed"):
             await upload(client, "chat", "hello", [f"{i}.txt" for i in range(25)])
         assert client.send_file.await_count == 2
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+class FakeClient:
+    """Records uploads and sends; can fail sends with FilePartMissingError."""
+
+    def __init__(self, clock, upload_seconds=60.0, fail_sends=0):
+        self.clock = clock
+        self.upload_seconds = upload_seconds
+        self.fail_sends = fail_sends
+        self.uploads = []
+        self.sends = []
+        self._next_id = 100
+
+    async def upload_file(self, file, progress_callback=None):
+        self.uploads.append(file)
+        self.clock.now += self.upload_seconds
+        return f"handle:{file}:{len(self.uploads)}"
+
+    async def send_file(self, entity, file, caption, **options):
+        if self.fail_sends > 0:
+            self.fail_sends -= 1
+            raise FilePartMissingError(request=None, capture=248)
+        files = list(file) if isinstance(file, list) else [file]
+        self.sends.append((files, caption, dict(options)))
+        messages = []
+        for _ in files or [None]:
+            messages.append(
+                SimpleNamespace(
+                    id=self._next_id,
+                    peer_id=PeerChannel(channel_id=1),
+                )
+            )
+            self._next_id += 1
+        return messages if isinstance(file, list) else messages[0]
+
+    async def get_entity(self, to):
+        return SimpleNamespace(username="chan")
+
+
+class TestStaleUploadRefresh:
+    @pytest.mark.asyncio
+    async def test_fresh_uploads_are_not_reuploaded(self, monkeypatch):
+        clock = FakeClock()
+        monkeypatch.setattr(main_module.time, "monotonic", clock)
+        client = FakeClient(clock, upload_seconds=30)
+        await upload(client, 1, "m", ["a", "b", "c"])
+        assert client.uploads == ["a", "b", "c"]
+        assert len(client.sends) == 1
+
+    @pytest.mark.asyncio
+    async def test_stale_uploads_are_refreshed_newest_first(self, monkeypatch):
+        clock = FakeClock()
+        monkeypatch.setattr(main_module.time, "monotonic", clock)
+        # Each upload takes 6 minutes; after 4 files the first is 18 min old.
+        client = FakeClient(clock, upload_seconds=360)
+        await upload(client, 1, "m", ["a", "b", "c", "big"])
+        # c finished 6 min before sending, so it is still fresh.
+        assert client.uploads == ["a", "b", "c", "big", "b", "a"]
+        sent_files = client.sends[0][0]
+        assert sent_files == [
+            "handle:a:6",
+            "handle:b:5",
+            "handle:c:3",
+            "handle:big:4",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_missing_parts_trigger_reupload_and_retry(self, monkeypatch):
+        clock = FakeClock()
+        monkeypatch.setattr(main_module.time, "monotonic", clock)
+        client = FakeClient(clock, upload_seconds=10, fail_sends=1)
+        result = await upload(client, 1, "m", ["a", "b"])
+        assert client.uploads == ["a", "b", "b", "a"]
+        assert len(client.sends) == 1
+        assert client.sends[0][0] == ["handle:a:4", "handle:b:3"]
+        assert len(result.message_ids) == 2
+
+    @pytest.mark.asyncio
+    async def test_missing_parts_gives_up_after_attempts(self, monkeypatch):
+        clock = FakeClock()
+        monkeypatch.setattr(main_module.time, "monotonic", clock)
+        client = FakeClient(clock, upload_seconds=10, fail_sends=5)
+        with pytest.raises(FilePartMissingError):
+            await upload(client, 1, "m", ["a"])
+        assert len(client.uploads) == 1 + 2
+
+    @pytest.mark.asyncio
+    async def test_other_errors_are_not_retried(self, monkeypatch):
+        clock = FakeClock()
+        monkeypatch.setattr(main_module.time, "monotonic", clock)
+        client = FakeClient(clock, upload_seconds=10)
+
+        async def boom(**kwargs):
+            raise RuntimeError("nope")
+
+        client.send_file = boom
+        with pytest.raises(RuntimeError):
+            await upload(client, 1, "m", ["a"])
+        assert client.uploads == ["a"]
